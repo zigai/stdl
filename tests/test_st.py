@@ -158,7 +158,7 @@ def test_colored_styles_text_for_a_terminal_stdout(
 
 @pytest.mark.parametrize(
     ("name", "value"),
-    [("NO_COLOR", "1"), ("NO_COLOR", ""), ("NOCOLOR", "1"), ("TERM", "dumb")],
+    [("NO_COLOR", "1"), ("NO_COLOR", "0"), ("NOCOLOR", "1"), ("NOCOLOR", ""), ("TERM", "dumb")],
 )
 def test_colored_honors_color_switches_read_at_call_time(
     color_env: None, monkeypatch: pytest.MonkeyPatch, name: str, value: str
@@ -168,6 +168,23 @@ def test_colored_honors_color_switches_read_at_call_time(
 
     assert colored("TEXT", color="red") == "TEXT"
     assert st.with_style("TEXT", st.TextStyle(color="red"), stream=Terminal()) == "TEXT"
+
+
+def test_empty_no_color_does_not_disable_terminal_styles(
+    color_env: None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("NO_COLOR", "")
+    terminal = Terminal()
+    monkeypatch.setattr(sys, "stdout", terminal)
+
+    assert st.color_enabled()
+    assert colored("TEXT", color="red") == "\033[31mTEXT\033[0m"
+    assert st.with_style("TEXT", st.TextStyle(color="red"), stream=terminal) == (
+        "\033[31mTEXT\033[0m"
+    )
+    assert st.terminal_link("https://example.com", "TEXT", stream=terminal) == (
+        "\033[37m\033]8;;https://example.com\033\\TEXT\033]8;;\033\\\033[0m"
+    )
 
 
 def test_colored_checks_the_given_stream(color_env: None, monkeypatch: pytest.MonkeyPatch):

@@ -167,14 +167,14 @@ def color_enabled(stream: TextIO | None = None) -> bool:
     """
     Return whether ANSI escape codes should be written to ``stream``.
 
-    Codes are off when ``NO_COLOR`` or ``NOCOLOR`` is set to any value, when ``TERM`` is
-    ``dumb``, or when the stream is not a terminal. The environment is read on every call.
+    Codes are off when ``NO_COLOR`` is nonempty, ``NOCOLOR`` is set to any value,
+    ``TERM`` is ``dumb``, or the stream is not a terminal. The environment is read on every call.
 
     Args:
         stream (TextIO, optional): The stream the text is written to. Defaults to the current
             ``sys.stdout``.
     """
-    if "NO_COLOR" in os.environ or "NOCOLOR" in os.environ or os.environ.get("TERM") == "dumb":
+    if os.environ.get("NO_COLOR") or "NOCOLOR" in os.environ or os.environ.get("TERM") == "dumb":
         return False
 
     return (sys.stdout if stream is None else stream).isatty()
