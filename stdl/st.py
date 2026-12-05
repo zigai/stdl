@@ -407,7 +407,12 @@ def _char_width(c: str) -> int:
 
 def ansi_len(s: str) -> int:
     """Returns the terminal display width of the string without the ANSI codes."""
-    return sum(_char_width(c) for c in ansi_strip(s))
+    text = ansi_strip(s)
+    # Every ASCII character, controls included, is neither combining nor wide.
+    if text.isascii():
+        return len(text)
+
+    return sum(_char_width(c) for c in text)
 
 
 def ansi_ljust(s: str, width: int, fillchar: str = " ") -> str:
