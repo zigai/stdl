@@ -5,15 +5,13 @@ import importlib
 import json
 import math
 import os
-import pickle
-import platform
 import re
-import secrets
 import shlex
 import shutil
 import subprocess
 import sys
 import time
+from collections import deque
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -29,7 +27,6 @@ from datetime import UTC, datetime
 from functools import partial
 from os import PathLike
 from pathlib import Path
-from queue import Queue
 from types import ModuleType, TracebackType
 from typing import (
     IO,
@@ -517,10 +514,9 @@ def _iter_file_paths(
         return
 
     visited = {_dir_identity(os.fspath(directory))}
-    queue: Queue[str | PathLike[str]] = Queue()
-    queue.put(directory)
-    while not queue.empty():
-        next_dir = queue.get()
+    queue: deque[str | PathLike[str]] = deque([directory])
+    while queue:
+        next_dir = queue.popleft()
         with os.scandir(next_dir) as entries:
             for entry in sorted(entries, key=lambda entry: os.fspath(entry.name)):
                 if entry.is_dir():
@@ -529,7 +525,7 @@ def _iter_file_paths(
                         continue
 
                     visited.add(entry_identity)
-                    queue.put(entry.path)
+                    queue.append(entry.path)
                 elif entry.is_file():
                     yield entry.path
 
@@ -691,7 +687,7 @@ def _prepare_destination_path(
 def _copy_file_to_destination(source_path: str, destination_path: str) -> None:
     temp_path = os.path.join(
         os.path.dirname(destination_path),
-        f".{os.path.basename(destination_path)}.tmp-{secrets.token_hex(8)}",
+        f".{os.path.basename(destination_path)}.tmp-{os.urandom(8).hex()}",
     )
     try:
         shutil.copy2(source_path, temp_path)
@@ -706,7 +702,7 @@ def _copy_file_to_destination(source_path: str, destination_path: str) -> None:
 def _copy_directory_to_destination(
     source_path: str, destination_path: str, *, overwrite: bool
 ) -> None:
-    temp_path = f"{destination_path}.tmp-{secrets.token_hex(8)}"
+    temp_path = f"{destination_path}.tmp-{os.urandom(8).hex()}"
     try:
         shutil.copytree(source_path, temp_path)
         _replace_temp_path(temp_path, destination_path, overwrite=overwrite)
@@ -729,6 +725,8 @@ def _replace_temp_path(temp_path: str, destination_path: str, *, overwrite: bool
 
 def pickle_load(filepath: str | PathLike) -> object:
     """Loads a pickled file."""
+    import pickle
+
     with open(filepath, "rb") as f:
         return pickle.load(f)  # noqa: S301
 
@@ -740,6 +738,8 @@ async def pickle_load_async(filepath: str | PathLike) -> object:
 
 def pickle_dump(data: PickleDataT, filepath: str | PathLike) -> None:
     """Dumps an object to the specified filepath."""
+    import pickle
+
     with open(filepath, "wb") as f:
         pickle.dump(data, f)
 
@@ -1009,6 +1009,8 @@ def rand_filename(prefix: str = "file", ext: str = "", include_datetime: bool = 
     Returns:
         str: The generated random filename.
     """
+    import secrets
+
     if ext and not ext.startswith("."):
         ext = f".{ext}"
     num = str(secrets.randbelow(9_000_000_000) + 1_000_000_000).zfill(10)
@@ -1095,7 +1097,12 @@ def windows_has_drive(letter: str) -> bool:
 
 def is_wsl() -> bool:
     """Check if the current platform is Windows Subsystem for Linux (WSL)."""
-    return sys.platform == "linux" and "microsoft" in platform.platform()
+    if sys.platform != "linux":
+        return False
+
+    import platform
+
+    return "microsoft" in platform.platform()
 
 
 def mkdir(path: str | PathLike, mode: int = 511, exist_ok: bool = True) -> None:
@@ -1205,17 +1212,16 @@ def yield_dirs_in(
         Generator[str, None, None]: The paths of the directories that are found during travelsal.
     """
     visited = {_dir_identity(os.fspath(directory))}
-    queue: Queue[str | PathLike[str]] = Queue()
-    queue.put(directory)
-    while not queue.empty():
-        next_dir = queue.get()
+    queue: deque[str | PathLike[str]] = deque([directory])
+    while queue:
+        next_dir = queue.popleft()
         with os.scandir(next_dir) as entries:
             for entry in sorted(entries, key=lambda entry: os.fspath(entry.name)):
                 if entry.is_dir():
                     entry_identity = _entry_dir_identity(entry)
                     if recursive and entry_identity not in visited:
                         visited.add(entry_identity)
-                        queue.put(entry.path)
+                        queue.append(entry.path)
 
                     yield os.path.abspath(entry.path) if abs else entry.path
 

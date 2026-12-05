@@ -85,6 +85,38 @@ def test_yield_files_in_with_recursive():
     assert set(files_found) == {str(i) for i in files}
 
 
+@pytest.fixture
+def sibling_tree(tmp_path: Path) -> Path:
+    for name in ("a", "b"):
+        (tmp_path / name / "deep").mkdir(parents=True)
+        (tmp_path / name / f"{name}.txt").touch()
+        (tmp_path / name / "deep" / f"{name}.txt").touch()
+
+    return tmp_path
+
+
+def test_get_files_in_recursive_walks_breadth_first(sibling_tree: Path):
+    files_found = fs.get_files_in(sibling_tree, abs=False)
+
+    assert files_found == [
+        str(sibling_tree / "a" / "a.txt"),
+        str(sibling_tree / "b" / "b.txt"),
+        str(sibling_tree / "a" / "deep" / "a.txt"),
+        str(sibling_tree / "b" / "deep" / "b.txt"),
+    ]
+
+
+def test_get_dirs_in_recursive_walks_breadth_first(sibling_tree: Path):
+    dirs_found = fs.get_dirs_in(sibling_tree, abs=False)
+
+    assert dirs_found == [
+        str(sibling_tree / "a"),
+        str(sibling_tree / "b"),
+        str(sibling_tree / "a" / "deep"),
+        str(sibling_tree / "b" / "deep"),
+    ]
+
+
 def test_bytes_readable():
     assert fs.bytes_readable(0) == "0B"
     assert fs.bytes_readable(512) == "512.0 B"
