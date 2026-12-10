@@ -573,7 +573,7 @@ def _clone_with_path(
     path_object: File,
     path: str | PathLike,
     *,
-    abs: bool = False,
+    absolute: bool = False,
 ) -> File: ...
 
 
@@ -582,7 +582,7 @@ def _clone_with_path(
     path_object: Directory,
     path: str | PathLike,
     *,
-    abs: bool = False,
+    absolute: bool = False,
 ) -> Directory: ...
 
 
@@ -591,7 +591,7 @@ def _clone_with_path(
     path_object: PathBase,
     path: str | PathLike,
     *,
-    abs: bool = False,
+    absolute: bool = False,
 ) -> PathBase: ...
 
 
@@ -599,12 +599,12 @@ def _clone_with_path(
     path_object: PathBase,
     path: str | PathLike,
     *,
-    abs: bool = False,  # noqa: A002
+    absolute: bool = False,
 ) -> PathBase:
     if isinstance(path_object, File):
-        return File(path, encoding=path_object.encoding, abs=abs)
+        return File(path, encoding=path_object.encoding, abs=absolute)
 
-    return path_object.__class__(path, abs=abs)
+    return path_object.__class__(path, abs=absolute)
 
 
 def _ensure_directory_target_is_not_inside_source(source_path: str, destination_path: str) -> None:
@@ -1397,7 +1397,7 @@ def exec_cmd(
 
     start_time = time.time()
 
-    result = subprocess.run(  # noqa: S603
+    result = subprocess.run(
         cmd,
         timeout=timeout,
         shell=shell,
@@ -3009,7 +3009,9 @@ class Directory(PathBase):
             tuple[Directory, list[Directory], list[File]]: The current root, its child directories,
             and its child files.
         """
-        yield from _walk_directory(self, follow_symlinks=follow_symlinks, abs=abs, visited=None)
+        yield from _walk_directory(
+            self, follow_symlinks=follow_symlinks, absolute=abs, visited=None
+        )
 
     async def walk_async(
         self,
@@ -3040,7 +3042,7 @@ def _walk_directory(
     directory: Directory,
     *,
     follow_symlinks: bool,
-    abs: bool,  # noqa: A002
+    absolute: bool,
     visited: set[DirectoryIdentity] | None,
 ) -> Generator[tuple[Directory, list[Directory], list[File]], None, None]:
     if follow_symlinks:
@@ -3055,13 +3057,13 @@ def _walk_directory(
 
     subdirs: list[Directory] = []
     files: list[File] = []
-    for entry in directory.yield_entries(abs=abs):
+    for entry in directory.yield_entries(abs=absolute):
         if isinstance(entry, Directory):
             subdirs.append(entry)
         else:
             files.append(entry)
 
-    root = Directory(os.path.abspath(directory.path)) if abs else directory
+    root = Directory(os.path.abspath(directory.path)) if absolute else directory
     yield root, subdirs, files
 
     for subdir in subdirs:
@@ -3071,7 +3073,7 @@ def _walk_directory(
         yield from _walk_directory(
             subdir,
             follow_symlinks=follow_symlinks,
-            abs=abs,
+            absolute=absolute,
             visited=visited,
         )
 

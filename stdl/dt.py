@@ -320,7 +320,7 @@ def sleep(lo: float, hi: float | None = None) -> float:
     if lo > hi:
         raise ValueError(f"Minimum sleep time is higher that maximum. {(lo, hi)}")
 
-    t = random.uniform(lo, hi)  # noqa: S311 - Non-cryptographic jitter for sleep timing is intentional.
+    t = random.uniform(lo, hi)
     time.sleep(t)
 
     return t
