@@ -796,3 +796,28 @@ class TestPydanticColorSchemas:
 
         with pytest.raises(pydantic.ValidationError, match="Invalid webcolor repr"):
             adapter.validate_python("webcolor(red)")
+
+    def test_rgba_and_assa_schemas_match_serialized_values(self):
+        pydantic = pytest.importorskip("pydantic")
+
+        rgba_pattern = pydantic.TypeAdapter(RGBA).json_schema()["anyOf"][0]["pattern"]
+        assert re.fullmatch(rgba_pattern, repr(RGBA(255, 0, 0)))
+        assert re.fullmatch(rgba_pattern, repr(RGBA(255, 0, 0, 1e-5)))
+        assert re.fullmatch(rgba_pattern, repr(RGBA(255, 0, 0, 2e-5)))
+        assert not re.fullmatch(rgba_pattern, "rgba(255, 0, 0, 1.5)")
+
+        assa_schema = pydantic.TypeAdapter(ASSA).json_schema()
+        assa_pattern = assa_schema["anyOf"][1]["properties"]["value"]["pattern"]
+        assert re.fullmatch(assa_pattern, ASSA("4080ff").dict()["value"])
+        assert not re.fullmatch(assa_pattern, "&H4080ff")
+
+    def test_tiny_float_repr_schemas_match(self):
+        pydantic = pytest.importorskip("pydantic")
+
+        for cls, value in (
+            (HSV, HSV(0, 1e-5, 0)),
+            (HSL, HSL(0, 1e-5, 0)),
+            (CMYK, CMYK(0, 1e-5, 0, 0)),
+        ):
+            pattern = pydantic.TypeAdapter(cls).json_schema()["anyOf"][0]["pattern"]
+            assert re.fullmatch(pattern, repr(value))

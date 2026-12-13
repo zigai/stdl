@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 
 import pytest
@@ -67,6 +69,34 @@ class TestTimer:
         assert message_dict["time"] >= 0
         assert message_dict["args"] == [5, 4]
         assert message_dict["kwargs"] == {}
+
+    def test_default_sink_prints_to_current_stdout(self):
+        @timer()
+        def work() -> None:
+            return None
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            work()
+            work()
+
+        lines = buf.getvalue().splitlines()
+        assert len(lines) == 2
+        assert buf.getvalue().endswith("\n")
+
+    def test_serialize_unserializable_arguments(self):
+        sink = []
+
+        @timer(sink=sink.append, serialize=True, show_args=True)
+        def measure(tags, mapping):
+            return 42
+
+        circular: dict[str, object] = {}
+        circular["self"] = circular
+        assert measure({1, 2}, {(1, 2): circular}) == 42
+        payload = json.loads(sink[0])
+        assert payload["name"] == "measure"
+        assert len(payload["args"]) == 2
 
 
 class TestRetryDecorator:

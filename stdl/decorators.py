@@ -1,6 +1,5 @@
 import inspect
 import json
-import sys
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -11,9 +10,29 @@ P = ParamSpec("P")
 T = TypeVar("T")
 
 
+def _json_default(value: object) -> str:
+    try:
+        return str(value)
+    except Exception:  # noqa: BLE001
+        return f"<{type(value).__name__}>"
+
+
+def _serialize_message(message_dict: dict[str, Any]) -> str:
+    try:
+        return json.dumps(message_dict, default=_json_default)
+    except (TypeError, ValueError):
+        safe_dict = {
+            "name": message_dict["name"],
+            "time": message_dict["time"],
+            "args": [_json_default(a) for a in message_dict["args"]],
+            "kwargs": {str(k): _json_default(v) for k, v in message_dict["kwargs"].items()},
+        }
+        return json.dumps(safe_dict)
+
+
 def timer(
     r: int | None = 2,
-    sink: Callable[[str], object] = sys.stdout.write,
+    sink: Callable[[str], object] = print,
     show_args: bool = False,
     serialize: bool = False,
     sep: str = " | ",
@@ -59,10 +78,7 @@ def timer(
                     "args": func_args,
                     "kwargs": kwargs,
                 }
-                if show_args:
-                    message_dict["args"] = func_args
-                    message_dict["kwargs"] = kwargs
-                message = json.dumps(message_dict)
+                message = _serialize_message(message_dict)
 
             sink(message)
 

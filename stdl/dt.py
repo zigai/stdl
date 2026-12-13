@@ -157,6 +157,7 @@ def datetime_fmt(
         pass
     else:
         raise TypeError(type(d))
+
     fmt = _validated_date_fmt(fmt)
     date_fmt = f"%{fmt[0]}{dsep}%{fmt[1]}{dsep}%{fmt[2]}"
     time_fmt = f"%H{tsep}%M{tsep}%S"
@@ -193,6 +194,7 @@ def time_fmt(
         tm = datetime.fromtimestamp(t, tz=UTC if utc else None)
     else:
         raise TypeError(type(t))
+
     ts = tm.strftime(f"%H{sep}%M{sep}%S")
     if ms:
         ms_str = f"{int(tm.microsecond / 1000)}".zfill(3)
@@ -233,15 +235,16 @@ def date_fmt(
         ```
     """
     if d is None:
-        d = datetime.fromtimestamp(time.time(), tz=UTC).astimezone().date()
+        d = datetime.fromtimestamp(time.time(), tz=UTC).date()
     elif isinstance(d, (float, int)):
-        d = datetime.fromtimestamp(d, tz=UTC).astimezone().date()
+        d = datetime.fromtimestamp(d, tz=UTC).date()
     elif isinstance(d, datetime):
         d = d.date()
     elif isinstance(d, date):
         pass
     else:
         raise TypeError(type(d))
+
     fmt = _validated_date_fmt(fmt)
 
     return d.strftime(f"%{fmt[0]}{sep}%{fmt[1]}{sep}%{fmt[2]}")
@@ -362,7 +365,7 @@ def _parse_milliseconds(second_part: str, original_time: str, ms: bool) -> tuple
         if not millis_str.isdigit():
             raise ValueError(f"Invalid milliseconds in time: '{original_time}'")
 
-        return second_part, int(millis_str.ljust(3, "0")) / 1000
+        return second_part, int(millis_str) / (10 ** len(millis_str))
 
     return second_part, 0.0
 
@@ -409,7 +412,12 @@ def hms_to_seconds(time: str, ms: bool = False) -> float | None:
 
     parts = time.split(":")
     if len(parts) == 1:
-        return float(parts[0])
+        if parts[0].startswith(("+", "-")):
+            raise ValueError(f"Invalid time value: '{time}'")
+
+        result = float(parts[0])
+
+        return -result if negative else result
 
     parts[-1], time_millis = _parse_milliseconds(parts[-1], time, ms)
 

@@ -1,11 +1,18 @@
+import json
 import os
+import pickle
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import pytest
+import yaml
 
 from stdl import fs
 from stdl.fs import File
@@ -124,6 +131,8 @@ def test_bytes_readable():
     assert fs.bytes_readable(1048576) == "1.0 MB"
     assert fs.bytes_readable(1073741824) == "1.0 GB"
     assert fs.bytes_readable(1500) == "1.46 KB"
+    assert fs.bytes_readable(1024**5) == "1.0 PB"
+    assert fs.bytes_readable(1024**9) == "1024.0 YB"
 
     with pytest.raises(ValueError, match=r"-1"):
         fs.bytes_readable(-1)
@@ -138,6 +147,10 @@ def test_readable_size_to_bytes():
     assert fs.readable_size_to_bytes("1kb") == 1024
     assert fs.readable_size_to_bytes("1 KB") == 1024
     assert fs.readable_size_to_bytes("1KB", kb_size=1000) == 1000
+
+    for exponent in range(5, 9):
+        size_bytes = 1024**exponent
+        assert fs.readable_size_to_bytes(fs.bytes_readable(size_bytes)) == size_bytes
 
     with pytest.raises(ValueError, match=r"Invalid size format"):
         fs.readable_size_to_bytes("1XB")
@@ -2056,3 +2069,522 @@ class TestDirectoryXattr:
                 pytest.skip("Extended attributes not supported on this filesystem")
 
             raise
+
+
+def test_move_files_existing_and_mkdir(tmp_path: Path):
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    f1 = src / "a.txt"
+    f1.write_text("x")
+
+    fs.move_files([f1], dst)
+    assert not f1.exists()
+    assert (dst / "a.txt").read_text() == "x"
+
+    f2 = src / "b.txt"
+    f2.write_text("y")
+    missing = tmp_path / "new"
+    with pytest.raises(FileNotFoundError):
+        fs.move_files([f2], missing)
+
+    fs.move_files([f2], missing, mkdir=True)
+    assert (missing / "b.txt").read_text() == "y"
+
+    not_a_dir = tmp_path / "plain.txt"
+    not_a_dir.write_text("plain")
+    with pytest.raises(NotADirectoryError):
+        fs.move_files([], not_a_dir)
+
+
+def test_json_append_handles_empty_compact_and_object(tmp_path: Path):
+    empty_json = tmp_path / "empty.json"
+    fs.json_dump([], empty_json)
+    fs.json_append({"a": 1}, empty_json)
+    assert fs.json_load(empty_json) == [{"a": 1}]
+
+    compact_json = tmp_path / "compact.json"
+    compact_json.write_text('[{"id": 1}]')
+    fs.json_append({"id": 2}, compact_json)
+    assert fs.json_load(compact_json) == [{"id": 1}, {"id": 2}]
+
+    object_json = tmp_path / "obj.json"
+    object_json.write_text('{"id": 1}')
+    fs.json_append({"id": 2}, object_json)
+    assert fs.json_load(object_json) == [{"id": 1}, {"id": 2}]
+
+
+def test_json_append_concurrent_preserves_all_entries(tmp_path: Path):
+    target = tmp_path / "conc.json"
+    target.write_text("[0]\n")
+    barrier = threading.Barrier(4)
+
+    def worker(val: int) -> None:
+        barrier.wait(timeout=5)
+        fs.json_append(val, target)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in (1, 2, 3, 4)]
+    for t in threads:
+        t.start()
+
+    for t in threads:
+        t.join(10)
+
+    data = json.loads(target.read_text())
+    assert sorted(data) == [0, 1, 2, 3, 4]
+
+
+def test_failed_dumps_and_writes_preserve_existing_files(tmp_path: Path):
+    json_path = tmp_path / "data.json"
+    json_path.write_text('{"orig": true}\n')
+    circ: dict[str, object] = {}
+    circ["self"] = circ
+
+    with pytest.raises(ValueError, match="Circular reference"):
+        fs.json_dump(circ, json_path)
+
+    assert json_path.read_text() == '{"orig": true}\n'
+
+    arr_path = tmp_path / "arr.json"
+    arr_path.write_text("[1]\n")
+    with pytest.raises(ValueError, match="Circular reference"):
+        fs.json_append(circ, arr_path)
+
+    assert arr_path.read_text() == "[1]\n"
+
+    pkl_path = tmp_path / "data.pkl"
+    fs.pickle_dump({"orig": 1}, pkl_path)
+    orig_pkl = pkl_path.read_bytes()
+
+    with pytest.raises((pickle.PicklingError, AttributeError)):
+        fs.pickle_dump(lambda x: x, pkl_path)
+
+    assert pkl_path.read_bytes() == orig_pkl
+
+    yaml_path = tmp_path / "data.yaml"
+    yaml_path.write_text("orig: true\n")
+    with pytest.raises(yaml.YAMLError):
+        fs.yaml_dump(object(), yaml_path)
+
+    assert yaml_path.read_text() == "orig: true\n"
+
+    toml_path = tmp_path / "data.toml"
+    toml_path.write_text("orig = true\n")
+    with pytest.raises(TypeError):
+        fs.toml_dump(["not", "a", "dict"], toml_path)  # type: ignore[arg-type]
+
+    assert toml_path.read_text() == "orig = true\n"
+
+    txt_file = fs.File(str(tmp_path / "text.txt"))
+    txt_file.write("original", newline=False)
+    with pytest.raises(TypeError):
+        txt_file.write(123)  # type: ignore[arg-type]
+
+    assert txt_file.read() == "original"
+
+    def broken_iter():
+        yield "partial"
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        txt_file.write_iter(broken_iter())
+
+    assert txt_file.read() == "original"
+
+
+def test_file_copy_to_overwrite_false_concurrent_no_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    a = tmp_path / "a"
+    b = tmp_path / "b"
+    out = tmp_path / "out"
+    for d in (a, b, out):
+        d.mkdir()
+
+    (a / "data.txt").write_text("ONE\n")
+    (b / "data.txt").write_text("TWO\n")
+
+    real_copy2 = shutil.copy2
+    file_barrier = threading.Barrier(2)
+
+    def synced_copy2(src: str, dst: str, *args: object, **kwargs: object):
+        res = real_copy2(src, dst, *args, **kwargs)
+        file_barrier.wait(timeout=10)
+        return res
+
+    monkeypatch.setattr(shutil, "copy2", synced_copy2)
+    results: dict[str, str] = {}
+
+    def copy_file(name: str, src: Path) -> None:
+        try:
+            fs.File(str(src)).copy_to(fs.Directory(str(out)), overwrite=False)
+            results[name] = "OK"
+        except FileExistsError as exc:
+            results[name] = type(exc).__name__
+
+    threads = [
+        threading.Thread(target=copy_file, args=("t1", a / "data.txt")),
+        threading.Thread(target=copy_file, args=("t2", b / "data.txt")),
+    ]
+    for t in threads:
+        t.start()
+
+    for t in threads:
+        t.join(10)
+
+    assert sorted(results.values()) == ["FileExistsError", "OK"]
+    assert (out / "data.txt").read_text() in {"ONE\n", "TWO\n"}
+
+
+def test_directory_copy_to_overwrite_false_concurrent_no_clobber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    d1 = tmp_path / "d1" / "pkg"
+    d2 = tmp_path / "d2" / "pkg"
+    dout = tmp_path / "dout"
+    d1.mkdir(parents=True)
+    d2.mkdir(parents=True)
+    dout.mkdir()
+    (d1 / "marker.txt").write_text("D1")
+    (d2 / "marker.txt").write_text("D2")
+
+    real_copytree = shutil.copytree
+    dir_barrier = threading.Barrier(2)
+
+    def synced_copytree(src: str, dst: str, *args: object, **kwargs: object):
+        res = real_copytree(src, dst, *args, **kwargs)
+        dir_barrier.wait(timeout=10)
+        return res
+
+    monkeypatch.setattr(shutil, "copytree", synced_copytree)
+    dir_results: dict[str, str] = {}
+
+    def copy_dir(name: str, src: Path) -> None:
+        try:
+            fs.Directory(str(src)).copy_to(fs.Directory(str(dout)), overwrite=False)
+            dir_results[name] = "OK"
+        except FileExistsError as exc:
+            dir_results[name] = type(exc).__name__
+
+    dthreads = [
+        threading.Thread(target=copy_dir, args=("t1", d1)),
+        threading.Thread(target=copy_dir, args=("t2", d2)),
+    ]
+    for t in dthreads:
+        t.start()
+
+    for t in dthreads:
+        t.join(10)
+
+    assert sorted(dir_results.values()) == ["FileExistsError", "OK"]
+    assert (dout / "pkg" / "marker.txt").read_text() in {"D1", "D2"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink behavior is platform-specific")
+def test_copy_and_move_overwrite_false_reject_dangling_symlink(tmp_path: Path):
+    src_file = tmp_path / "src.txt"
+    src_file.write_text("data")
+    dest_file = tmp_path / "dest.txt"
+    dest_file.symlink_to(tmp_path / "missing-target")
+
+    with pytest.raises(FileExistsError):
+        fs.File(str(src_file)).copy_to(fs.File(str(dest_file)), overwrite=False)
+
+    assert dest_file.is_symlink()
+
+    with pytest.raises(FileExistsError):
+        fs.File(str(src_file)).move_to(fs.File(str(dest_file)), overwrite=False)
+
+    assert dest_file.is_symlink()
+    assert src_file.exists()
+
+    src_dir = tmp_path / "srcdir"
+    src_dir.mkdir()
+    dest_parent = tmp_path / "destparent"
+    dest_parent.mkdir()
+    dest_dir_link = dest_parent / "srcdir"
+    dest_dir_link.symlink_to(tmp_path / "missing-dir")
+
+    with pytest.raises(FileExistsError):
+        fs.Directory(str(src_dir)).copy_to(fs.Directory(str(dest_parent)), overwrite=False)
+
+    assert dest_dir_link.is_symlink()
+
+    with pytest.raises(FileExistsError):
+        fs.Directory(str(src_dir)).move_to(fs.Directory(str(dest_parent)), overwrite=False)
+
+    assert dest_dir_link.is_symlink()
+    assert src_dir.is_dir()
+
+
+def test_move_to_failure_preserves_existing_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    out = tmp_path / "out"
+    out.mkdir()
+    src_file = tmp_path / "src.txt"
+    src_file.write_text("NEW\n")
+    dest_file = out / "src.txt"
+    dest_file.write_text("ORIGINAL-DEST\n")
+
+    def failing_move(a: str, b: str) -> None:
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(shutil, "move", failing_move)
+
+    with pytest.raises(OSError, match="copy failed"):
+        fs.File(str(src_file)).move_to(fs.Directory(str(out)), overwrite=True)
+
+    assert src_file.read_text() == "NEW\n"
+    assert dest_file.read_text() == "ORIGINAL-DEST\n"
+
+    src_dir = tmp_path / "pkg"
+    src_dir.mkdir()
+    (src_dir / "f.txt").write_text("new-dir")
+    dest_dir = out / "pkg"
+    dest_dir.mkdir()
+    (dest_dir / "f.txt").write_text("orig-dir")
+
+    with pytest.raises(OSError, match="copy failed"):
+        fs.Directory(str(src_dir)).move_to(fs.Directory(str(out)), overwrite=True)
+
+    assert (src_dir / "f.txt").read_text() == "new-dir"
+    assert (dest_dir / "f.txt").read_text() == "orig-dir"
+
+
+def test_copy_to_interrupt_cleans_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    src = tmp_path / "src.txt"
+    src.write_text("x" * 100)
+
+    def boom(a: str, b: str) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, "replace", boom)
+
+    with pytest.raises(KeyboardInterrupt):
+        fs.File(str(src)).copy_to(fs.Directory(str(out)))
+
+    assert list(out.iterdir()) == []
+
+    src_dir = tmp_path / "sdir"
+    src_dir.mkdir()
+    (src_dir / "a.txt").write_text("hi")
+    with pytest.raises(KeyboardInterrupt):
+        fs.Directory(str(src_dir)).copy_to(fs.Directory(str(out)))
+
+    assert list(out.iterdir()) == []
+
+
+def test_as_uri_has_single_empty_authority(tmp_path: Path):
+    file_path = tmp_path / "x y.txt"
+    file_uri = fs.File(str(file_path)).as_uri()
+    assert file_uri.startswith("file:///")
+    assert not file_uri.startswith("file:////")
+    assert unquote(urlparse(file_uri).path) == str(file_path)
+
+    dir_path = tmp_path / "dir name"
+    dir_path.mkdir()
+    dir_uri = fs.Directory(str(dir_path)).as_uri()
+    assert dir_uri.startswith("file:///")
+    assert not dir_uri.startswith("file:////")
+    assert unquote(urlparse(dir_uri).path) == str(dir_path)
+
+
+def test_mkdirs_creates_inside_destination_even_if_cwd_has_same_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    work = tmp_path / "work"
+    (work / "sub").mkdir(parents=True)
+    monkeypatch.chdir(work)
+
+    fs.mkdirs(dest, ["sub"])
+    assert (dest / "sub").is_dir()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink behavior is platform-specific")
+def test_remove_dangling_symlink_and_directory_symlink(tmp_path: Path):
+    link = tmp_path / "link.txt"
+    link.symlink_to(tmp_path / "missing")
+    fs.File(str(link)).remove()
+    assert not link.is_symlink()
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "keep.txt").write_text("keep")
+    dir_link = tmp_path / "ldir"
+    dir_link.symlink_to(real, target_is_directory=True)
+    fs.Directory(str(dir_link)).remove()
+    assert not dir_link.is_symlink()
+    assert (real / "keep.txt").read_text() == "keep"
+
+    dangling_dir = tmp_path / "dangling_dir"
+    dangling_dir.symlink_to(tmp_path / "missing_dir", target_is_directory=True)
+    fs.Directory(str(dangling_dir)).remove()
+    assert not dangling_dir.is_symlink()
+
+
+def test_exec_cmd_shell_true_preserves_string():
+    result = fs.exec_cmd("echo hello", shell=True)
+    assert result.stdout.strip() == "hello"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process group test")
+def test_exec_cmd_timeout_kills_grandchildren(tmp_path: Path):
+    pidfile = tmp_path / "gc.pid"
+    script = tmp_path / "child.py"
+    script.write_text(
+        "import subprocess, time\n"
+        "g = subprocess.Popen(['sleep', '6'])\n"
+        f"open({str(pidfile)!r}, 'w').write(str(g.pid))\n"
+        "time.sleep(30)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        fs.exec_cmd([sys.executable, str(script)], timeout=0.5)
+
+    gpid = int(pidfile.read_text())
+    time.sleep(0.1)
+    try:
+        os.kill(gpid, 0)
+        alive = True
+    except ProcessLookupError:
+        alive = False
+
+    if alive:
+        os.kill(gpid, 9)
+
+    assert not alive
+
+
+def test_name_helpers_reject_traversal_and_absolute_names(tmp_path: Path):
+    inner = tmp_path / "inner"
+    inner.mkdir()
+    file_path = inner / "a.txt"
+    file_path.write_text("x")
+    f = fs.File(str(file_path))
+    d = fs.Directory(str(inner))
+
+    for bad in ("..", ".", "", "../evil", "/abs/evil"):
+        with pytest.raises(ValueError, match="Invalid path name"):
+            f.with_name(bad)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            d.with_name(bad)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            f.rename(bad)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            d.rename(bad)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            d.file(bad)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            d.directory(bad)
+
+    for bad_part in ("../evil", "/abs/evil"):
+        with pytest.raises(ValueError, match="Invalid path name"):
+            f.with_stem(bad_part)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            f.with_prefix(bad_part)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            f.with_suffix(bad_part)
+
+        with pytest.raises(ValueError, match="Invalid path name"):
+            f.with_ext(bad_part)
+
+    assert file_path.exists()
+
+
+def test_ensure_paths_dont_exist_raises_file_exists_error(tmp_path: Path):
+    existing = tmp_path / "exists.txt"
+    existing.touch()
+    with pytest.raises(FileExistsError):
+        fs.ensure_paths_dont_exist(existing)
+
+
+def test_bare_name_parent_is_dot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "x.txt").write_text("data")
+
+    parent = fs.File("x.txt").parent
+    assert parent.path == "."
+    assert any(Path(f.path).name == "x.txt" for f in parent.yield_files())
+    assert fs.Directory("sub").parent.path == "."
+
+
+def test_directory_home_reads_current_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake_home = str(tmp_path / "fakehome")
+    monkeypatch.setenv("HOME", fake_home)
+    assert fs.Directory.home().path == os.path.expanduser("~")
+    assert fs.Directory.home().path == fake_home
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux xdg-open test")
+def test_start_file_handles_apostrophes_and_spaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    out_file = tmp_path / "argv.txt"
+    xdg = fake_bin / "xdg-open"
+    xdg.write_text(f"#!/bin/sh\nprintf '%s' \"$1\" > {str(out_file)!r}\n")
+    xdg.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ['PATH']}")
+    monkeypatch.setattr(fs, "is_wsl", lambda: False)
+
+    target = tmp_path / "Bob's report.txt"
+    target.touch()
+    fs.start_file(target)
+    assert out_file.read_text() == str(target)
+
+
+@pytest.mark.skipif(fs.SEP != "/", reason="POSIX-only backslash filename")
+def test_posix_backslash_filename_preserved(tmp_path: Path):
+    path = tmp_path / r"a\b.txt"
+    path.write_text("x")
+    assert fs.File(str(path)).read() == "x"
+
+    dir_path = tmp_path / r"dir\sub"
+    dir_path.mkdir()
+    assert fs.Directory(str(dir_path)).exists
+
+
+def test_ext_filter_excludes_dotfiles_separators_and_normalizes_unicode(tmp_path: Path):
+    (tmp_path / ".txt").touch()
+    (tmp_path / "keep.txt").touch()
+    (tmp_path / "a.\u00e9").touch()
+    (tmp_path / "archive.tar.gz").touch()
+    (tmp_path / "photos.txt").mkdir()
+    (tmp_path / "photos.txt" / "noext").touch()
+
+    assert [os.path.basename(p) for p in fs.get_files_in(tmp_path, ext="txt")] == ["keep.txt"]
+    assert [os.path.basename(p) for p in fs.get_files_in(tmp_path, ext="e\u0301")] == ["a.\u00e9"]
+    assert fs.get_files_in(tmp_path, ext="txt/noext") == []
+    assert [os.path.basename(p) for p in fs.get_files_in(tmp_path, ext="tar.gz")] == [
+        "archive.tar.gz"
+    ]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="Linux only - os.setxattr not available on macOS/Windows",
+)
+def test_xattr_non_utf8_roundtrip(tmp_path: Path):
+    f = fs.File(str(tmp_path / "bin.dat"))
+    f.touch()
+    raw = b"\xff\xfe\x00\x80"
+    try:
+        f.set_xattr(raw, "bin")
+        val = f.get_xattr("bin")
+        assert val.encode("utf-8", "surrogateescape") == raw
+    except OSError as e:
+        if e.errno == 95:  # EOPNOTSUPP
+            pytest.skip("Extended attributes not supported on this filesystem")
+
+        raise

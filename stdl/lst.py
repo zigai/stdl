@@ -130,6 +130,14 @@ def replace_sublists(items: list[Any], sublist: list[Any], replacement: list[Any
         >>> replace_all_sublist([1, 2, 3, 2, 3], [2, 3], [5])
         [1, 5, 5]
     """
+    if not sublist:
+        result = list(replacement)
+        for item in items:
+            result.append(item)
+            result.extend(replacement)
+
+        return result
+
     result = []
     i = 0
     len_old = len(sublist)

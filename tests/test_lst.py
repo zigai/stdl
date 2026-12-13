@@ -1,6 +1,6 @@
 import pytest
 
-from stdl.lst import chunks, split
+from stdl.lst import chunks, replace_sublists, split
 
 
 def test_chunks():
@@ -26,3 +26,10 @@ def test_split_with_invalid_input():
 
     with pytest.raises(ValueError, match=r"^0$"):
         split(values, 0)
+
+
+def test_replace_sublists():
+    assert replace_sublists([1, 2, 3, 2, 3], [2, 3], [5]) == [1, 5, 5]
+    assert replace_sublists([1, 2], [], [9]) == [9, 1, 9, 2, 9]
+    assert replace_sublists([], [], [9]) == [9]
+    assert replace_sublists([1, 2], [], []) == [1, 2]

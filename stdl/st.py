@@ -332,7 +332,7 @@ class sf:  # noqa: N801
 
         dirname, filename = os.path.split(filepath)
         filename = cls.filename(filename, replace_with)
-        dirname = remove(dirname, '|?*<>:"')
+        dirname = remove(dirname, '|?*<>:"', replace_with=replace_with)
 
         return os.path.join(dirname, filename)
 
@@ -353,15 +353,6 @@ def snake_case(s: str) -> str:
     ).lower()
 
 
-def camel_case(s: str) -> str:
-    """Converts a given string to camelCase."""
-    s = re.sub(r"(_|-)+", " ", s).title().replace(" ", "")
-    if not s:
-        return ""
-
-    return s[0].lower() + s[1:]
-
-
 def _char_class(c: str) -> str:
     if c.isupper():
         return "A"
@@ -373,8 +364,7 @@ def _char_class(c: str) -> str:
     return c
 
 
-def kebab_case(s: str) -> str:
-    """Converts a given string to kebab-case."""
+def _split_words(s: str) -> list[str]:
     RE_WORDS = r"[A-Z]{2,}(?=[A-Z][a-z]+[0-9]*|\b)|[A-Z]?[a-z]+[0-9]*|[A-Z]|[0-9]+"
     RE_SEP = r"(\s|_|-)+"
 
@@ -388,7 +378,21 @@ def kebab_case(s: str) -> str:
 
     spaced.append(s[end:])
 
-    return "-".join(re.sub(RE_SEP, " ", "".join(spaced)).split())
+    return re.sub(RE_SEP, " ", "".join(spaced)).split()
+
+
+def camel_case(s: str) -> str:
+    """Converts a given string to camelCase."""
+    words = _split_words(s)
+    if not words:
+        return ""
+
+    return words[0].lower() + "".join(w[:1].upper() + w[1:].lower() for w in words[1:])
+
+
+def kebab_case(s: str) -> str:
+    """Converts a given string to kebab-case."""
+    return "-".join(_split_words(s))
 
 
 def wrapped(text: str, width: int, newline: str = "\n") -> str:

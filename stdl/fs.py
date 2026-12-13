@@ -8,9 +8,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
+import unicodedata
+import weakref
 from collections import deque
 from collections.abc import (
     AsyncGenerator,
@@ -22,8 +26,10 @@ from collections.abc import (
     Iterable,
     Iterator,
 )
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from functools import partial
 from os import PathLike
 from pathlib import Path
@@ -260,6 +266,7 @@ def _validate_anyio_module(module: ModuleType) -> AnyIOModule:
         return module
 
     missing = next(name for name in _ANYIO_REQUIRED_ATTRIBUTES if not hasattr(module, name))
+
     raise ImportError(f"AnyIO module is missing required attribute {missing!r}")
 
 
@@ -530,6 +537,31 @@ def _iter_file_paths(
                     yield entry.path
 
 
+SIZE_UNITS = ("B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB")
+
+
+class PathLock:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: weakref.WeakValueDictionary[str, PathLock] = weakref.WeakValueDictionary()
+
+
+@contextmanager
+def _path_lock(path: str | PathLike) -> Iterator[None]:
+    key = _real_comparison_path(path)
+    with _PATH_LOCKS_GUARD:
+        entry = _PATH_LOCKS.get(key)
+        if entry is None:
+            entry = PathLock()
+            _PATH_LOCKS[key] = entry
+
+    with entry.lock:
+        yield
+
+
 def _normalized_ext(ext: str | tuple[str, ...] | None) -> str | tuple[str, ...] | None:
     if ext is None:
         return None
@@ -540,11 +572,44 @@ def _normalized_ext(ext: str | tuple[str, ...] | None) -> str | tuple[str, ...] 
 
 
 def _normalize_single_ext(ext: str) -> str:
-    normalized = ext.lower()
+    normalized = unicodedata.normalize("NFC", ext).lower()
     if normalized and not normalized.startswith("."):
         return f".{normalized}"
 
     return normalized
+
+
+def _matches_ext(file_path: str, normalized_ext: str | tuple[str, ...]) -> bool:
+    name = unicodedata.normalize("NFC", os.path.basename(file_path)).lower()
+    _stem, suffix = os.path.splitext(name)
+    candidates = (normalized_ext,) if isinstance(normalized_ext, str) else normalized_ext
+    for item in candidates:
+        if not item:
+            if not suffix:
+                return True
+
+            continue
+
+        if os.sep in item or (os.altsep is not None and os.altsep in item) or "/" in item:
+            continue
+
+        if suffix and name.endswith(item) and len(name) > len(item):
+            return True
+
+    return False
+
+
+def _validate_entry_name(name: str) -> str:
+    if (
+        name in ("", ".", "..")
+        or os.sep in name
+        or (os.altsep is not None and os.altsep in name)
+        or os.path.isabs(name)
+        or bool(os.path.splitdrive(name)[0])
+    ):
+        raise ValueError(f"Invalid path name: {name!r}")
+
+    return name
 
 
 def _remove_existing_path(path: str) -> None:
@@ -623,7 +688,11 @@ def _ensure_expected_destination_type(
 ) -> None:
     if expected_type == "file" and os.path.isdir(path) and not os.path.islink(path):
         raise IsADirectoryError(path)
-    if expected_type == "directory" and not os.path.isdir(path):
+    if (
+        expected_type == "directory"
+        and not os.path.isdir(path)
+        and (os.path.exists(path) or not os.path.islink(path))
+    ):
         raise NotADirectoryError(path)
 
 
@@ -671,12 +740,12 @@ def _prepare_destination_path(
         else:
             raise FileNotFoundError(f"No such directory: '{parent}'")
 
-    if os.path.exists(path):
-        if expected_type is not None:
-            _ensure_expected_destination_type(path, expected_type)
-
+    if os.path.lexists(path):
         if not overwrite:
             raise FileExistsError(path)
+
+        if expected_type is not None:
+            _ensure_expected_destination_type(path, expected_type)
 
         if remove_existing:
             _remove_existing_path(path)
@@ -684,16 +753,31 @@ def _prepare_destination_path(
     return False
 
 
-def _copy_file_to_destination(source_path: str, destination_path: str) -> None:
+def _link_no_overwrite(source_path: str, destination_path: str) -> None:
+    try:
+        os.link(source_path, destination_path, follow_symlinks=False)
+    except NotImplementedError:
+        os.link(source_path, destination_path)
+
+    os.remove(source_path)
+
+
+def _copy_file_to_destination(
+    source_path: str, destination_path: str, *, overwrite: bool = True
+) -> None:
     temp_path = os.path.join(
         os.path.dirname(destination_path),
         f".{os.path.basename(destination_path)}.tmp-{os.urandom(8).hex()}",
     )
     try:
         shutil.copy2(source_path, temp_path)
-        os.replace(temp_path, destination_path)
-    except Exception:
-        if os.path.exists(temp_path):
+
+        if overwrite:
+            os.replace(temp_path, destination_path)
+        else:
+            _link_no_overwrite(temp_path, destination_path)
+    except BaseException:
+        if os.path.lexists(temp_path):
             _remove_existing_path(temp_path)
 
         raise
@@ -702,25 +786,114 @@ def _copy_file_to_destination(source_path: str, destination_path: str) -> None:
 def _copy_directory_to_destination(
     source_path: str, destination_path: str, *, overwrite: bool
 ) -> None:
-    temp_path = f"{destination_path}.tmp-{os.urandom(8).hex()}"
+    dest_no_sep = destination_path.rstrip(SEP) or destination_path
+    temp_path = f"{dest_no_sep}.tmp-{os.urandom(8).hex()}"
     try:
         shutil.copytree(source_path, temp_path)
         _replace_temp_path(temp_path, destination_path, overwrite=overwrite)
-    except Exception:
-        if os.path.exists(temp_path):
+    except BaseException:
+        if os.path.lexists(temp_path):
+            _remove_existing_path(temp_path)
+
+        raise
+
+
+def _move_file_to_destination(source_path: str, destination_path: str, *, overwrite: bool) -> None:
+    temp_path = os.path.join(
+        os.path.dirname(destination_path),
+        f".{os.path.basename(destination_path)}.tmp-{os.urandom(8).hex()}",
+    )
+    try:
+        shutil.move(source_path, temp_path)
+
+        if overwrite:
+            os.replace(temp_path, destination_path)
+        else:
+            _link_no_overwrite(temp_path, destination_path)
+    except BaseException:
+        if not os.path.lexists(source_path) and os.path.lexists(temp_path):
+            with suppress(OSError):
+                shutil.move(temp_path, source_path)
+
+        if os.path.lexists(temp_path):
+            _remove_existing_path(temp_path)
+
+        raise
+
+
+def _move_directory_to_destination(
+    source_path: str, destination_path: str, *, overwrite: bool
+) -> None:
+    dest_no_sep = destination_path.rstrip(SEP) or destination_path
+    temp_path = f"{dest_no_sep}.tmp-{os.urandom(8).hex()}"
+    try:
+        shutil.move(source_path, temp_path)
+        _replace_temp_path(temp_path, destination_path, overwrite=overwrite)
+    except BaseException:
+        if not os.path.lexists(source_path) and os.path.lexists(temp_path):
+            with suppress(OSError):
+                shutil.move(temp_path, source_path)
+
+        if os.path.lexists(temp_path):
             _remove_existing_path(temp_path)
 
         raise
 
 
 def _replace_temp_path(temp_path: str, destination_path: str, *, overwrite: bool) -> None:
-    if os.path.exists(destination_path):
-        if not overwrite:
-            raise FileExistsError(destination_path)
+    dest_no_sep = destination_path.rstrip(SEP) or destination_path
+    with _path_lock(destination_path):
+        backup_path: str | None = None
+        if os.path.lexists(destination_path):
+            if not overwrite:
+                raise FileExistsError(destination_path)
 
-        _remove_existing_path(destination_path)
+            backup_path = f"{dest_no_sep}.bak-{os.urandom(8).hex()}"
+            os.replace(destination_path, backup_path)
 
-    os.replace(temp_path, destination_path)
+        try:
+            os.replace(temp_path, destination_path)
+        except BaseException:
+            if (
+                backup_path is not None
+                and os.path.lexists(backup_path)
+                and not os.path.lexists(destination_path)
+            ):
+                with suppress(OSError):
+                    os.replace(backup_path, destination_path)
+
+            raise
+        else:
+            if backup_path is not None and os.path.lexists(backup_path):
+                _remove_existing_path(backup_path)
+
+
+def _atomic_write(
+    path: str | PathLike,
+    writer: Callable[[IO[Any]], object],
+    *,
+    mode: Literal["w", "wb"] = "w",
+    encoding: str | None = "utf-8",
+) -> None:
+    target_path = os.fspath(path)
+    temp_path = os.path.join(
+        os.path.dirname(target_path),
+        f".{os.path.basename(target_path)}.tmp-{os.urandom(8).hex()}",
+    )
+    try:
+        if "b" in mode:
+            with open(temp_path, mode) as f:
+                writer(f)
+        else:
+            with open(temp_path, mode, encoding=encoding) as f:
+                writer(f)
+
+        os.replace(temp_path, target_path)
+    except BaseException:
+        if os.path.lexists(temp_path):
+            _remove_existing_path(temp_path)
+
+        raise
 
 
 def pickle_load(filepath: str | PathLike) -> object:
@@ -740,8 +913,7 @@ def pickle_dump(data: PickleDataT, filepath: str | PathLike) -> None:
     """Dumps an object to the specified filepath."""
     import pickle
 
-    with open(filepath, "wb") as f:
-        pickle.dump(data, f)
+    _atomic_write(filepath, lambda f: pickle.dump(data, f), mode="wb")
 
 
 async def pickle_dump_async(data: PickleDataT, filepath: str | PathLike) -> None:
@@ -791,35 +963,27 @@ def json_append(
                   See json.dump() documentation for more information.
         indent (int, optional): The number of spaces to use for indentation. Defaults to 4.
     """
-    file = File(filepath)
     path = os.fspath(filepath)
 
-    if not file.exists or file.size == 0:
-        json_dump([data], filepath, encoding=encoding, indent=indent, default=default)
-        return
+    with _path_lock(path):
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            json_dump([data], path, encoding=encoding, indent=indent, default=default)
+            return
 
-    with open(path, "a+", encoding=encoding) as f:
-        f.seek(0)
-        first_char = f.read(1)
-        if first_char == "[":
-            f.seek(0, os.SEEK_END)
-            f.seek(f.tell() - 2, os.SEEK_SET)
-            f.truncate()
-            f.write(",\n")
-            json.dump(data, f, indent=indent, default=default)
-            f.write("]\n")
-        elif first_char == "{":
-            file_data = first_char + f.read()
-            f.seek(0)
-            f.truncate()
-            f.seek(0)
-            f.write("[\n")
-            f.write(file_data)
-            f.write(",\n")
-            json.dump(data, f, indent=indent, default=default)
-            f.write("]\n")
+        try:
+            with open(path, encoding=encoding) as f:
+                existing = json.load(f)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Cannot parse '{path}' as JSON.") from exc
+
+        if isinstance(existing, list):
+            items = [*existing, data]
+        elif isinstance(existing, dict):
+            items = [existing, data]
         else:
-            raise ValueError(f"Cannot parse '{path}' as JSON.")
+            raise ValueError(f"Cannot parse '{path}' as JSON.")  # noqa: TRY004
+
+        json_dump(items, path, encoding=encoding, indent=indent, default=default)
 
 
 async def json_append_async(
@@ -852,8 +1016,11 @@ def json_dump(
         default: A function that gets called on objects that cannot be serialized. Default: str
         indent (int): number of spaces to use when indenting the output json. Default: 4
     """
-    with open(os.fspath(path), "w", encoding=encoding) as f:
-        json.dump(data, f, indent=indent, default=default)
+    _atomic_write(
+        path,
+        lambda f: json.dump(data, f, indent=indent, default=default),
+        encoding=encoding,
+    )
 
 
 async def json_dump_async(
@@ -906,8 +1073,7 @@ def yaml_dump(data: YamlValue, path: str | PathLike, encoding: str = "utf-8") ->
     """
     import yaml
 
-    with open(path, "w", encoding=encoding) as f:
-        yaml.safe_dump(data, f)
+    _atomic_write(path, lambda f: yaml.safe_dump(data, f), encoding=encoding)
 
 
 async def yaml_dump_async(data: YamlValue, path: str | PathLike, encoding: str = "utf-8") -> None:
@@ -930,8 +1096,7 @@ async def toml_load_async(path: str | PathLike, encoding: str = "utf-8") -> dict
 def toml_dump(data: dict[str, Any], path: str | PathLike, encoding: str = "utf-8") -> None:
     import toml
 
-    with open(path, "w", encoding=encoding) as f:
-        toml.dump(data, f)
+    _atomic_write(path, lambda f: toml.dump(data, f), encoding=encoding)
 
 
 async def toml_dump_async(
@@ -986,14 +1151,17 @@ def move_files(
         FileNotFoundError : if the target directory does not exist and mkdir is False.
     """
     directory = os.fspath(directory)
-    if exists(directory):
+    if not exists(directory):
         if mkdir:
             os.makedirs(directory, exist_ok=True)
         else:
             raise FileNotFoundError(f"{directory} is not a directory")
+    elif not isdir(directory):
+        raise NotADirectoryError(f"{directory} is not a directory")
 
     for file in files:
-        os.rename(os.fspath(file), f"{directory}{SEP}{os.path.basename(file)}")
+        file_path = os.fspath(file)
+        os.rename(file_path, os.path.join(directory, os.path.basename(file_path)))
 
 
 def rand_filename(prefix: str = "file", ext: str = "", include_datetime: bool = False) -> str:
@@ -1013,6 +1181,7 @@ def rand_filename(prefix: str = "file", ext: str = "", include_datetime: bool = 
 
     if ext and not ext.startswith("."):
         ext = f".{ext}"
+
     num = str(secrets.randbelow(9_000_000_000) + 1_000_000_000).zfill(10)
     if include_datetime:
         creation_time = datetime.now(tz=UTC).astimezone().strftime("%Y-%m-%d.%H-%M-%S-%f")[:-3]
@@ -1038,12 +1207,11 @@ def bytes_readable(size_bytes: int) -> str:
     if size_bytes == 0:
         return "0B"
 
-    i = math.floor(math.log(size_bytes, 1024))
+    i = min(math.floor(math.log(size_bytes, 1024)), len(SIZE_UNITS) - 1)
     p = math.pow(1024, i)
     s = round(size_bytes / p, 2)
-    size_name = ("B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB")
 
-    return f"{s} {size_name[i]}"
+    return f"{s} {SIZE_UNITS[i]}"
 
 
 def readable_size_to_bytes(size: str, kb_size: Literal[1000, 1024] = 1024) -> int:
@@ -1064,13 +1232,13 @@ def readable_size_to_bytes(size: str, kb_size: Literal[1000, 1024] = 1024) -> in
     if size.isdigit():
         return int(size)
 
-    match = re.match(r"^(\d+(\.\d+)?)(B|KB|MB|GB|TB)$", size)
+    match = re.match(r"^(\d+(?:\.\d+)?)(B|KB|MB|GB|TB|PB|EB|ZB|YB)$", size)
     if not match:
         raise ValueError(f"Invalid size format: {size}")
 
-    number, unit = float(match.group(1)), match.group(3)
+    number, unit = Decimal(match.group(1)), match.group(2)
 
-    units = {"B": 1, "KB": kb_size, "MB": kb_size**2, "GB": kb_size**3, "TB": kb_size**4}
+    units = {unit_name: kb_size**idx for idx, unit_name in enumerate(SIZE_UNITS)}
 
     if unit not in units:
         raise ValueError(f"Invalid unit: {unit}")
@@ -1125,13 +1293,12 @@ def mkdirs(dest: str | PathLike, names: list[str]) -> None:
         dest (str | Path): The destination directory.
         names (list[str]): A list of directory names to be created in the destination directory.
     """
-    if not exists(dest):
-        mkdir(dest)
+    dest_path = os.fspath(dest)
+    if not exists(dest_path):
+        mkdir(dest_path)
 
     for i in names:
-        if not exists(i):
-            path = f"{dest}{SEP}{i}"
-            mkdir(path)
+        mkdir(os.path.join(dest_path, i))
 
 
 def yield_files_in(
@@ -1160,7 +1327,7 @@ def yield_files_in(
     normalized_ext = _normalized_ext(ext)
 
     for file_path in _iter_file_paths(directory, recursive=recursive):
-        if normalized_ext is not None and not file_path.lower().endswith(normalized_ext):
+        if normalized_ext is not None and not _matches_ext(file_path, normalized_ext):
             continue
 
         yield os.path.abspath(file_path) if abs else file_path
@@ -1278,7 +1445,7 @@ def ensure_paths_dont_exist(*args: str | PathLike | Iterable[str | PathLike]) ->
         *args : one or more strings representing the paths to check. Can also include an Iterable of paths.
 
     Raises:
-        FileNotFoundError : if one of the provided paths exists.
+        FileExistsError : if one of the provided paths exists.
     """
 
     def check_path(path: str | PathLike) -> None:
@@ -1356,6 +1523,84 @@ class CompletedCommand(subprocess.CompletedProcess):
         }
 
 
+def _kill_process_tree(process: subprocess.Popen[Any], *, isolate_group: bool) -> None:
+    if isolate_group:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    with suppress(ProcessLookupError):
+        process.kill()
+
+
+def _exec_cmd_posix_timeout(
+    cmd: list[str] | str,
+    *,
+    timeout: float,
+    shell: bool,
+    capture_output: bool,
+    check: bool,
+    cwd: str | None,
+    stdin: IO | None,
+    stdout: IO | None,
+    stderr: IO | None,
+    input_data: str | bytes | None,
+    env: dict[str, str] | None,
+    text: bool,
+    options: dict[str, Any],
+) -> subprocess.CompletedProcess[Any]:
+    popen_stdin: IO[Any] | int | None = stdin
+    if input_data is not None:
+        if stdin is not None:
+            raise ValueError("stdin and input arguments may not both be used.")
+
+        popen_stdin = subprocess.PIPE
+
+    popen_stdout: IO[Any] | int | None = stdout
+    popen_stderr: IO[Any] | int | None = stderr
+    if capture_output:
+        if stdout is not None or stderr is not None:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+
+        popen_stdout = subprocess.PIPE
+        popen_stderr = subprocess.PIPE
+
+    isolate_group = "start_new_session" not in options and "process_group" not in options
+    if isolate_group:
+        options["process_group"] = 0
+    else:
+        isolate_group = bool(options.get("start_new_session")) or options.get("process_group") == 0
+
+    process: subprocess.Popen[Any] = subprocess.Popen(
+        cmd,
+        shell=shell,
+        stdin=popen_stdin,
+        stdout=popen_stdout,
+        stderr=popen_stderr,
+        text=text,
+        env=env,
+        cwd=cwd,
+        **options,
+    )
+    with process:
+        try:
+            stdout_data, stderr_data = process.communicate(input_data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(process, isolate_group=isolate_group)
+            process.wait()
+            raise
+        except BaseException:
+            _kill_process_tree(process, isolate_group=isolate_group)
+            raise
+
+        retcode = process.wait()
+        if check and retcode:
+            raise subprocess.CalledProcessError(
+                retcode, process.args, output=stdout_data, stderr=stderr_data
+            )
+
+        return subprocess.CompletedProcess(process.args, retcode, stdout_data, stderr_data)
+
+
 def exec_cmd(
     cmd: list[str] | str,
     timeout: float | None = None,
@@ -1392,26 +1637,43 @@ def exec_cmd(
     Returns:
         subprocess.CompletedProcess : the completed process.
     """
-    if isinstance(cmd, str):
+    if isinstance(cmd, str) and not shell:
         cmd = shlex.split(cmd)
 
     start_time = time.time()
 
-    result = subprocess.run(
-        cmd,
-        timeout=timeout,
-        shell=shell,
-        check=check,
-        stdin=stdin,
-        stdout=stdout,
-        stderr=stderr,
-        capture_output=capture_output,
-        text=text,
-        input=input,
-        env=env,
-        cwd=cwd,
-        **kwargs,
-    )
+    if timeout is None or os.name != "posix":
+        result = subprocess.run(
+            cmd,
+            timeout=timeout,
+            shell=shell,
+            check=check,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            capture_output=capture_output,
+            text=text,
+            input=input,
+            env=env,
+            cwd=cwd,
+            **kwargs,
+        )
+    else:
+        result = _exec_cmd_posix_timeout(
+            cmd,
+            timeout=timeout,
+            shell=shell,
+            capture_output=capture_output,
+            check=check,
+            cwd=cwd,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            input_data=input,
+            env=env,
+            text=text,
+            options=dict(kwargs),
+        )
 
     return CompletedCommand(
         result.args,
@@ -1440,13 +1702,13 @@ def start_file(path: str | PathLike) -> None:
     """
     path = os.fspath(path)
     if is_wsl():
-        exec_cmd(f"cmd.exe /C start '{path}'", check=True)
+        exec_cmd(["cmd.exe", "/C", "start", "", path], check=True)
     elif sys.platform == "win32":
         os.startfile(path)  # noqa: S606
     elif sys.platform == "darwin":
-        exec_cmd(f"open {path}", check=True)
+        exec_cmd(["open", path], check=True)
     elif sys.platform == "linux":
-        exec_cmd(f"xdg-open '{path}'", check=True)
+        exec_cmd(["xdg-open", path], check=True)
     else:
         raise NotImplementedError(f"Unsupported platform: {sys.platform}")
 
@@ -1474,7 +1736,11 @@ class PathBase(PathLike):
             path (str | PathLike): The path.
             abs (bool): Whether to use the absolute path.
         """
-        self._path = os.fspath(path).replace("\\", SEP).replace("/", SEP)
+        raw_path = os.fspath(path)
+        if os.altsep is not None:
+            raw_path = raw_path.replace(os.altsep, SEP)
+
+        self._path = raw_path
         if abs:
             self._path = os.path.abspath(self._path)
 
@@ -1614,7 +1880,9 @@ class PathBase(PathLike):
         Args:
             name (str): The new name.
         """
-        new_path = os.path.join(self.parent.path, name)
+        name = _validate_entry_name(name)
+        parent = os.path.dirname(self.path)
+        new_path = os.path.join(parent, name) if parent else name
         os.rename(self.path, new_path)
 
         return _clone_with_path(self, new_path)
@@ -1803,9 +2071,7 @@ class PathBase(PathLike):
         if not self.is_absolute:
             raise ValueError("relative path can't be expressed as a file URI")
 
-        from urllib.request import pathname2url
-
-        return "file://" + pathname2url(os.path.abspath(self.path))
+        return Path(self.abspath).as_uri()
 
     def match(self, pattern: str) -> bool:
         """
@@ -1821,6 +2087,10 @@ class PathBase(PathLike):
 
     def with_name(self, name: str) -> Self:
         """Return a new path with the name changed."""
+        if not self.basename:
+            raise ValueError(f"{self.path!r} has an empty name")
+
+        name = _validate_entry_name(name)
         parent = os.path.dirname(self.path)
         if parent:
             return _clone_with_path(self, os.path.join(parent, name))
@@ -1890,7 +2160,7 @@ class PathBase(PathLike):
             Returns:
                 The value of the extended attribute.
             """
-            return os.getxattr(self.path, f"{group}.{name}").decode()
+            return os.getxattr(self.path, f"{group}.{name}").decode("utf-8", "surrogateescape")
 
         async def get_xattr_async(self, name: str, group: str = "user") -> str:
             """Async version of get_xattr()."""
@@ -1906,7 +2176,7 @@ class PathBase(PathLike):
                 group: The group of the extended attribute. Defaults to "user".
             """
             if isinstance(value, str):
-                value = value.encode()
+                value = value.encode("utf-8", "surrogateescape")
             os.setxattr(self.path, f"{group}.{name}", value)
 
             return self
@@ -1960,7 +2230,7 @@ class File(PathBase):
     @property
     def parent(self) -> Directory:
         """The parent directory."""
-        return Directory(os.path.dirname(self.path))
+        return Directory(os.path.dirname(self.path) or ".")
 
     @property
     def dirname(self) -> str:
@@ -2031,7 +2301,7 @@ class File(PathBase):
 
     def remove(self) -> File:
         """Remove the file."""
-        if not self.exists:
+        if not (self.exists or os.path.islink(self.path)):
             return self
 
         os.remove(self.path)
@@ -2377,10 +2647,11 @@ class File(PathBase):
             overwrite=overwrite,
             source_path=self.path,
             expected_type="file",
+            remove_existing=False,
         ):
             return _clone_with_path(self, dest_path)
 
-        shutil.move(self.path, dest_path)
+        _move_file_to_destination(self.path, dest_path, overwrite=overwrite)
 
         return _clone_with_path(self, dest_path)
 
@@ -2429,7 +2700,7 @@ class File(PathBase):
         ):
             return _clone_with_path(self, dest_path)
 
-        _copy_file_to_destination(self.path, dest_path)
+        _copy_file_to_destination(self.path, dest_path, overwrite=overwrite)
 
         return _clone_with_path(self, dest_path)
 
@@ -2463,26 +2734,39 @@ class File(PathBase):
         if not ext.startswith("."):
             ext = f".{ext}"
 
-        return _clone_with_path(self, os.path.join(self.dirname, f"{self.stem}{ext}"))
+        filename = _validate_entry_name(f"{self.stem}{ext}")
+
+        return _clone_with_path(
+            self, os.path.join(self.dirname, filename) if self.dirname else filename
+        )
 
     def with_suffix(self, suffix: str) -> File:
         """Add a suffix to the file's name and return the new File object."""
-        filename = f"{self.stem}{suffix}{self.suffix}"
-        return _clone_with_path(self, os.path.join(self.dirname, filename))
+        filename = _validate_entry_name(f"{self.stem}{suffix}{self.suffix}")
+        return _clone_with_path(
+            self, os.path.join(self.dirname, filename) if self.dirname else filename
+        )
 
     def with_prefix(self, prefix: str) -> File:
         """Add a prefix to the file's name and return the new File object."""
-        filename = f"{prefix}{self.stem}{self.suffix}"
-        return _clone_with_path(self, os.path.join(self.dirname, filename))
+        filename = _validate_entry_name(f"{prefix}{self.stem}{self.suffix}")
+        return _clone_with_path(
+            self, os.path.join(self.dirname, filename) if self.dirname else filename
+        )
 
     def with_stem(self, stem: str) -> File:
         """Return a new File with the stem changed, keeping the suffix."""
         suffix = self.suffix
-        return _clone_with_path(self, os.path.join(self.dirname, f"{stem}{suffix}"))
+        filename = _validate_entry_name(f"{stem}{suffix}")
+
+        return _clone_with_path(
+            self, os.path.join(self.dirname, filename) if self.dirname else filename
+        )
 
     def rename(self, name: str) -> File:
         """Rename the file and return the new File object."""
-        new_path = os.path.join(self.dirname, name)
+        name = _validate_entry_name(name)
+        new_path = os.path.join(self.dirname, name) if self.dirname else name
         os.rename(self.path, new_path)
 
         return _clone_with_path(self, new_path)
@@ -2528,6 +2812,26 @@ class File(PathBase):
         return File(rand_filename(prefix, ext))
 
     def _write(self, data: str | bytes, mode: str, *, newline: bool = True) -> None:
+        if mode == "wb":
+
+            def write_bytes(f: IO[Any]) -> None:
+                f.write(data)
+
+            _atomic_write(self.path, write_bytes, mode="wb")
+
+            return
+
+        if mode == "w":
+
+            def write_text(f: IO[Any]) -> None:
+                f.write(data)
+                if newline:
+                    f.write("\n")
+
+            _atomic_write(self.path, write_text, mode="w", encoding=self.encoding)
+
+            return
+
         if "b" in mode:
             with open(self.path, mode) as f:
                 f.write(data)
@@ -2538,6 +2842,16 @@ class File(PathBase):
                     f.write("\n")
 
     def _write_iter(self, data: Iterable[Any], mode: str, sep: str = "\n") -> None:
+        if mode == "w":
+            _atomic_write(
+                self.path,
+                lambda f: f.writelines(f"{entry}{sep}" for entry in data),
+                mode="w",
+                encoding=self.encoding,
+            )
+
+            return
+
         with open(self.path, mode, encoding=self.encoding) as f:
             f.writelines(f"{entry}{sep}" for entry in data)
 
@@ -2607,7 +2921,7 @@ class Directory(PathBase):
     @property
     def parent(self) -> Directory:
         """The parent directory."""
-        return Directory(os.path.dirname(self.path))
+        return Directory(os.path.dirname(self.path) or ".")
 
     @classmethod
     def rand(cls, prefix: str = "dir") -> Directory:
@@ -2642,10 +2956,11 @@ class Directory(PathBase):
             overwrite=overwrite,
             source_path=self.path,
             expected_type="directory",
+            remove_existing=False,
         ):
             return _clone_with_path(self, dest)
 
-        shutil.move(self.path, dest)
+        _move_directory_to_destination(self.path, dest, overwrite=overwrite)
 
         return _clone_with_path(self, dest)
 
@@ -2708,10 +3023,10 @@ class Directory(PathBase):
 
     def remove(self) -> Directory:
         """Remove the directory and all its contents."""
-        if not self.exists:
+        if not (self.exists or os.path.islink(self.path)):
             return self
 
-        shutil.rmtree(self.path)
+        _remove_existing_path(self.path)
 
         return self
 
@@ -3024,14 +3339,16 @@ class Directory(PathBase):
             yield entry
 
     def file(self, name: str) -> File:
-        return File(joinpath(self.path, safe_filename(name)))
+        clean_name = _validate_entry_name(safe_filename(_validate_entry_name(name)))
+        return File(joinpath(self.path, clean_name))
 
     def directory(self, name: str) -> Directory:
-        return Directory(joinpath(self.path, safe_filename(name)))
+        clean_name = _validate_entry_name(safe_filename(_validate_entry_name(name)))
+        return Directory(joinpath(self.path, clean_name))
 
     @classmethod
     def home(cls) -> Directory:
-        return Directory(HOME)
+        return Directory(os.path.expanduser("~"))
 
     @classmethod
     def cwd(cls) -> Directory:

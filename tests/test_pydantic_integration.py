@@ -1,6 +1,6 @@
 import pytest
 
-from stdl.color import ASSA, CMYK, HEX, HSL, HSV, RGB, RGBA
+from stdl.color import ASSA, CMYK, HEX, HSL, HSV, RGB, RGBA, webcolor
 
 try:
     pydantic = pytest.importorskip("pydantic")
@@ -134,3 +134,31 @@ def test_union_validation_reports_invalid_values():
 
     with pytest.raises(ValidationError):
         ColorUnionModel.model_validate({"color": 42})
+
+
+def test_invalid_color_values_raise_validation_error():
+    TypeAdapter = pydantic.TypeAdapter
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(RGB).validate_python("rgb(999, 0, 0)")
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(HSV).validate_python({"hue": 361, "saturation": 0, "value": 0})
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(HEX).validate_python({"value": "#12345"})
+
+    with pytest.raises(ValidationError):
+        TypeAdapter(webcolor).validate_python({"name": 123})
+
+
+def test_tiny_float_repr_round_trips():
+    TypeAdapter = pydantic.TypeAdapter
+
+    for cls, value in (
+        (HSV, HSV(0, 0.00001, 0)),
+        (HSL, HSL(0, 0.00001, 0)),
+        (CMYK, CMYK(0, 0.00001, 0, 0)),
+        (RGBA, RGBA(255, 0, 0, 0.00001)),
+    ):
+        assert TypeAdapter(cls).validate_python(repr(value)) == value

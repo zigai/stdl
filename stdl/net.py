@@ -1,5 +1,6 @@
 import os
 import warnings
+from contextlib import suppress
 from http.client import HTTPMessage
 from urllib.request import urlopen, urlretrieve
 
@@ -39,6 +40,75 @@ class DownloadSizeExceededError(Exception):
         return f"File size {self.filesize} ({bytes_readable(self.filesize)}) exceeds maximum size limit of {self.maxsize} bytes ({bytes_readable(self.maxsize)})"
 
 
+def _close_response(response: object) -> None:
+    close = getattr(response, "close", None)
+    if callable(close):
+        close()
+
+
+def _check_content_length(url: str, maxsize: int) -> None:
+    response = urlopen(url)
+    try:
+        content_length = response.headers.get("Content-Length")
+    finally:
+        _close_response(response)
+
+    if content_length is not None:
+        filesize = int(content_length)
+        if filesize > maxsize:
+            raise DownloadSizeExceededError(filesize, maxsize)
+
+
+def _check_temp_size(temp_path: str, maxsize: int | None, tsize: int | None = None) -> None:
+    if maxsize is None:
+        return
+
+    if tsize is not None and tsize > maxsize:
+        raise DownloadSizeExceededError(tsize, maxsize)
+
+    if os.path.lexists(temp_path):
+        current_size = os.path.getsize(temp_path)
+        if current_size > maxsize:
+            raise DownloadSizeExceededError(current_size, maxsize)
+
+
+def _retrieve_to_temp(
+    url: str,
+    temp_path: str,
+    *,
+    maxsize: int | None,
+    progressbar: bool,
+) -> tuple[str, HTTPMessage]:
+    if progressbar and ProgressBarTQDM is not None:
+        with ProgressBarTQDM(unit="B", unit_scale=True, unit_divisor=1024) as t:
+
+            def progress_hook(b: int = 1, bsize: int = 1, tsize: int | None = None) -> None:
+                _check_temp_size(temp_path, maxsize, tsize)
+                t.update_to(b, bsize, tsize)
+
+            result = urlretrieve(url, temp_path, reporthook=progress_hook, data=None)
+
+        t.total = t.n
+
+        return result
+
+    if progressbar and ProgressBarTQDM is None:
+        warnings.warn(
+            "progressbar=True requested but tqdm is not installed; downloading without progress bar.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    if maxsize is not None:
+
+        def size_hook(_b: int = 1, _bsize: int = 1, tsize: int | None = None) -> None:
+            _check_temp_size(temp_path, maxsize, tsize)
+
+        return urlretrieve(url, temp_path, reporthook=size_hook, data=None)
+
+    return urlretrieve(url, temp_path)
+
+
 def download(
     url: str,
     path: str,
@@ -64,28 +134,34 @@ def download(
     if maxsize is not None:
         if isinstance(maxsize, str):
             maxsize = readable_size_to_bytes(maxsize)
-        filesize = int(urlopen(url).headers.get("Content-Length", 0))
-        if filesize > maxsize:
-            raise DownloadSizeExceededError(filesize, maxsize)
 
-    if os.path.exists(path) and not overwrite:
+        _check_content_length(url, maxsize)
+
+    if os.path.lexists(path) and not overwrite:
         raise FileExistsError(path)
 
-    if progressbar and ProgressBarTQDM is not None:
-        with ProgressBarTQDM(unit="B", unit_scale=True, unit_divisor=1024) as t:
-            r = urlretrieve(url, path, reporthook=t.update_to, data=None)
-        t.total = t.n
-    else:
-        if progressbar and ProgressBarTQDM is None:
-            warnings.warn(
-                "progressbar=True requested but tqdm is not installed; downloading without progress bar.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    temp_path = os.path.join(
+        os.path.dirname(path),
+        f".{os.path.basename(path)}.tmp-{os.urandom(8).hex()}",
+    )
 
-        r = urlretrieve(url, path)
+    try:
+        r = _retrieve_to_temp(url, temp_path, maxsize=maxsize, progressbar=progressbar)
+        _check_temp_size(temp_path, maxsize)
 
-    return r
+        if overwrite:
+            os.replace(temp_path, path)
+        else:
+            os.link(temp_path, path)
+            os.remove(temp_path)
+    except BaseException:
+        if os.path.lexists(temp_path):
+            with suppress(OSError):
+                os.remove(temp_path)
+
+        raise
+
+    return path, r[1]
 
 
 __all__ = ["download"]

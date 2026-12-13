@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Sequence as SequenceType
 
 
-class ColorValueError(Exception):
+class ColorValueError(ValueError):
     pass
 
 
@@ -1093,6 +1093,9 @@ def _is_css_color_name(name: str) -> T.TypeGuard[CssColorName]:
 
 
 def _css_color_name(name: str) -> CssColorName:
+    if not isinstance(name, str):
+        raise ColorValueError("Web color name must be a string")
+
     name = name.lower()
     if not _is_css_color_name(name):
         raise ColorValueError(f"Unknown web color name '{name}'")
@@ -1278,7 +1281,7 @@ if _HAS_PYDANTIC:
             return RGBA(data["r"], data["g"], data["b"], data["a"])
 
         match = re.fullmatch(
-            r"\s*rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*((?:\d+(?:\.\d+)?|\.\d+))\s*\)\s*",
+            r"\s*rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\)\s*",
             value,
         )
         if not match:
@@ -1314,7 +1317,7 @@ if _HAS_PYDANTIC:
             return HSV(data["h"], data["s"], data["v"])
 
         match = re.fullmatch(
-            r"\s*hsv\(\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*\)\s*",
+            r"\s*hsv\(\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\)\s*",
             value,
         )
         if not match:
@@ -1335,7 +1338,7 @@ if _HAS_PYDANTIC:
             return HSL(data["h"], data["s"], data["l"])
 
         match = re.fullmatch(
-            r"\s*hsl\(\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*\)\s*",
+            r"\s*hsl\(\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\)\s*",
             value,
         )
         if not match:
@@ -1358,7 +1361,7 @@ if _HAS_PYDANTIC:
             return CMYK(data["c"], data["m"], data["y"], data["k"])
 
         match = re.fullmatch(
-            r"\s*cmyk\(\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*\)\s*",
+            r"\s*cmyk\(\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*\)\s*",
             value,
         )
         if not match:
@@ -1541,10 +1544,15 @@ if _HAS_PYDANTIC:
         "y": {"type": "number", "minimum": 0, "maximum": 100},
         "k": {"type": "number", "minimum": 0, "maximum": 100},
     }
-    assa_value = {
+    assa_clean_value = {
         "type": "string",
         "pattern": r"^[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$",
         "examples": ["00ff00", "ff00ff00"],
+    }
+    assa_value = {
+        "type": "string",
+        "pattern": r"^(?:&[Hh](?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})&|[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?)$",
+        "examples": ["&H00ff00&", "00ff00", "ff00ff00"],
     }
 
     _register_color(
@@ -1563,8 +1571,8 @@ if _HAS_PYDANTIC:
         parse_rgba,
         title="RGBA",
         string_description="String representation rgba(r, g, b, a) with 0-255 integer channels and alpha 0-1",
-        string_pattern=r"^\s*rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0|1|0?\.\d+)\s*\)\s*$",
-        string_examples=["rgba(255, 0, 0, 1)", "rgba(0, 128, 255, 0.5)"],
+        string_pattern=r"^\s*rgba\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*(?:0(?:\.\d+)?(?:[eE][+-]?\d+)?|1(?:\.0+)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|(?:\d+(?:\.\d+)?|\.\d+)[eE]-\d+)\s*\)\s*$",
+        string_examples=["rgba(255, 0, 0, 1.0)", "rgba(0, 128, 255, 0.5)"],
         object_description="Object with integer channels 0-255 and alpha 0-1",
         object_variants=[
             (
@@ -1605,7 +1613,7 @@ if _HAS_PYDANTIC:
         parse_hsv,
         title="HSV",
         string_description="String representation hsv(h, s, v)",
-        string_pattern=r"^\s*hsv\(\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)\s*$",
+        string_pattern=r"^\s*hsv\(\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*\)\s*$",
         string_examples=["hsv(120.0, 100.0, 100.0)"],
         object_description="Object with hue 0-360, saturation/value 0-100",
         object_variants=[
@@ -1629,7 +1637,7 @@ if _HAS_PYDANTIC:
         parse_hsl,
         title="HSL",
         string_description="String representation hsl(h, s, l)",
-        string_pattern=r"^\s*hsl\(\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)\s*$",
+        string_pattern=r"^\s*hsl\(\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*\)\s*$",
         string_examples=["hsl(240.0, 100.0, 50.0)"],
         object_description="Object with hue 0-360, saturation/lightness 0-100",
         object_variants=[
@@ -1653,7 +1661,7 @@ if _HAS_PYDANTIC:
         parse_cmyk,
         title="CMYK",
         string_description="String representation cmyk(c, m, y, k)",
-        string_pattern=r"^\s*cmyk\(\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*\)\s*$",
+        string_pattern=r"^\s*cmyk\(\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*,\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\s*\)\s*$",
         string_examples=["cmyk(0, 100, 100, 0)", "cmyk(10.5, 0, 25, 5)"],
         object_description="Object with CMYK percentages 0-100",
         object_variants=[
@@ -1672,7 +1680,7 @@ if _HAS_PYDANTIC:
         object_description="Object with ASSA hex value (BBGGRR or AABBGGRR)",
         object_variants=[
             ({"value": assa_value}, ["value"]),
-            ({"clean_value": assa_value}, ["clean_value"]),
+            ({"clean_value": assa_clean_value}, ["clean_value"]),
         ],
     )
 

@@ -42,6 +42,9 @@ def test_camel_case():
     assert camel_case("foo______BAR") == "fooBar"
     assert camel_case("foo______   BAR") == "fooBar"
     assert camel_case("foo _ _ BAR") == "fooBar"
+    assert camel_case("fooBar") == "fooBar"
+    assert camel_case("FooBar") == "fooBar"
+    assert camel_case(camel_case("foo_bar")) == "fooBar"
     assert camel_case("") == ""
     assert camel_case("_") == ""
     assert camel_case("--") == ""
@@ -238,6 +241,10 @@ class TestStringFilter:
         assert st.sf.filepath(
             os.path.join("path", "to", "file:name*.txt"), replace_with="_"
         ) == os.path.join("path", "to", "file_name_.txt")
+
+        assert st.sf.filepath(os.path.join("a:b", "c?d.txt"), replace_with="_") == os.path.join(
+            "a_b", "c_d.txt"
+        )
 
         assert st.sf.filepath(os.path.join("normal", "path", "filename.txt")) == os.path.join(
             "normal", "path", "filename.txt"

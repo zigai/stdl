@@ -512,6 +512,12 @@ def test_async_structured_file_helpers(tmp_path: Path) -> None:
         await fs.json_dump_async({"answer": 42}, json_path)
         assert await fs.json_load_async(json_path) == {"answer": 42}
 
+        append_path = tmp_path / "append.json"
+        await fs.json_dump_async([], append_path)
+        await fs.json_append_async({"n": 1}, append_path)
+        await fs.json_append_async({"n": 2}, append_path)
+        assert await fs.json_load_async(append_path) == [{"n": 1}, {"n": 2}]
+
         await fs.yaml_dump_async({"answer": 42}, yaml_path)
         assert await fs.yaml_load_async(yaml_path) == {"answer": 42}
 

@@ -1,3 +1,4 @@
+import time
 from datetime import date, datetime, timedelta
 
 import pytest
@@ -89,6 +90,13 @@ def test_millisecond_padding():
     assert hms_to_seconds("00:00:00.1", ms=True) == pytest.approx(0.1)
     assert hms_to_seconds("00:00:00.01", ms=True) == pytest.approx(0.01)
     assert hms_to_seconds("00:00:00.001", ms=True) == pytest.approx(0.001)
+    assert hms_to_seconds("00:00:00.1234", ms=True) == pytest.approx(0.1234)
+    assert hms_to_seconds("00:00:00.0005", ms=True) == pytest.approx(0.0005)
+
+
+def test_hms_to_seconds_bare_negative():
+    assert hms_to_seconds("-123") == -123.0
+    assert hms_to_seconds("-123.456", ms=True) == pytest.approx(-123.456)
 
 
 @pytest.mark.parametrize(
@@ -154,6 +162,17 @@ def test_date_fmt():
     assert date_fmt(date(1970, 1, 1)) == "1970-01-01"
     assert date_fmt(0) == "1970-01-01"
     assert date_fmt(0, fmt="dmY") == "01-01-1970"
+
+
+def test_date_fmt_uses_utc_date_across_timezones(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        assert date_fmt(0) == "1970-01-01"
+        assert datetime_fmt(0).startswith(date_fmt(0))
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 @pytest.mark.parametrize("fmt", ["Y", "Ymdx", "abc", "%Y", "YYm"])
