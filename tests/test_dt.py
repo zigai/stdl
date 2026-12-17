@@ -165,14 +165,17 @@ def test_date_fmt():
 
 
 def test_date_fmt_uses_utc_date_across_timezones(monkeypatch: pytest.MonkeyPatch):
+    tzset = getattr(time, "tzset", None)
     monkeypatch.setenv("TZ", "America/New_York")
-    time.tzset()
+    if tzset is not None:
+        tzset()
     try:
         assert date_fmt(0) == "1970-01-01"
         assert datetime_fmt(0).startswith(date_fmt(0))
     finally:
         monkeypatch.undo()
-        time.tzset()
+        if tzset is not None:
+            tzset()
 
 
 @pytest.mark.parametrize("fmt", ["Y", "Ymdx", "abc", "%Y", "YYm"])

@@ -9,7 +9,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 import pytest
 import yaml
@@ -2383,14 +2384,16 @@ def test_as_uri_has_single_empty_authority(tmp_path: Path):
     file_uri = fs.File(str(file_path)).as_uri()
     assert file_uri.startswith("file:///")
     assert not file_uri.startswith("file:////")
-    assert unquote(urlparse(file_uri).path) == str(file_path)
+    assert urlparse(file_uri).netloc == ""
+    assert url2pathname(urlparse(file_uri).path) == str(file_path)
 
     dir_path = tmp_path / "dir name"
     dir_path.mkdir()
     dir_uri = fs.Directory(str(dir_path)).as_uri()
     assert dir_uri.startswith("file:///")
     assert not dir_uri.startswith("file:////")
-    assert unquote(urlparse(dir_uri).path) == str(dir_path)
+    assert urlparse(dir_uri).netloc == ""
+    assert url2pathname(urlparse(dir_uri).path) == str(dir_path)
 
 
 def test_mkdirs_creates_inside_destination_even_if_cwd_has_same_name(
@@ -2522,7 +2525,7 @@ def test_bare_name_parent_is_dot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 def test_directory_home_reads_current_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     fake_home = str(tmp_path / "fakehome")
-    monkeypatch.setenv("HOME", fake_home)
+    monkeypatch.setenv("USERPROFILE" if os.name == "nt" else "HOME", fake_home)
     assert fs.Directory.home().path == os.path.expanduser("~")
     assert fs.Directory.home().path == fake_home
 
